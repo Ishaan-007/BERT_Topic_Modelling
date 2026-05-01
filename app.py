@@ -34,11 +34,20 @@ import time
 import plotly.io as pio
 from agent import agent
 
-# Check for API Key
+# Check for API Keys
 if not os.environ.get("MISTRAL_API_KEY"):
     print("\n" + "!"*80)
     print("CRITICAL WARNING: MISTRAL_API_KEY environment variable is NOT set.")
-    print("The agent will fail with a 401 Unauthorized error when calling Mistral.")
+    print("!"*80 + "\n")
+
+if not os.environ.get("GROQ_API_KEY"):
+    print("\n" + "!"*80)
+    print("CRITICAL WARNING: GROQ_API_KEY environment variable is NOT set.")
+    print("!"*80 + "\n")
+
+if not os.environ.get("GOOGLE_API_KEY"):
+    print("\n" + "!"*80)
+    print("CRITICAL WARNING: GOOGLE_API_KEY environment variable is NOT set.")
     print("!"*80 + "\n")
 
 print(f"[app.py] Starting with Gradio {gr.__version__}")

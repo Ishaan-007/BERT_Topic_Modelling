@@ -24,11 +24,20 @@ from langchain_core.prompts import PromptTemplate
 from langchain_core.output_parsers import JsonOutputParser
 from langchain_mistralai import ChatMistralAI
 from langchain_groq import ChatGroq
+from langchain_google_genai import ChatGoogleGenerativeAI
 from sentence_transformers import SentenceTransformer
+
+# Global model for evaluating label similarities quickly
+_label_sim_model = None
 from sklearn.cluster import AgglomerativeClustering, DBSCAN
 from sklearn.metrics.pairwise import cosine_similarity
 from sklearn.decomposition import PCA
 import nltk
+import torch
+from transformers import AutoTokenizer
+from adapters import AutoAdapterModel
+import umap
+import hdbscan
 
 nltk.download("punkt",     quiet=True)
 nltk.download("punkt_tab", quiet=True)
@@ -38,7 +47,7 @@ from nltk.tokenize import sent_tokenize
 # Constants
 # ─────────────────────────────────────────────────────────────────────────────
 RUN_CONFIGS = {
-    "abstract": ["Abstract"],
+    "abstract": ["Combined"],
     "title":    ["Title"],
 }
 
@@ -117,14 +126,36 @@ def _clean_sentences(raw: list) -> list:
 
 
 def _texts_to_sentences(texts: list) -> list:
-    nested = list(map(sent_tokenize, texts))
-    flat   = [s for sub in nested for s in sub]
-    return _clean_sentences(flat)
+    # Professor requested document-level embeddings (one vector per paper),
+    # so we do NOT use sent_tokenize here anymore. We just clean the raw text.
+    return _clean_sentences(texts)
 
 
 def _embed(sentences: list) -> np.ndarray:
-    model = SentenceTransformer(MODEL_NAME)
-    return model.encode(sentences, normalize_embeddings=True, show_progress_bar=False)
+    print(f"Loading SPECTER2 for {len(sentences)} items...")
+    tokenizer = AutoTokenizer.from_pretrained('allenai/specter2_base')
+    model = AutoAdapterModel.from_pretrained('allenai/specter2_base')
+    model.load_adapter("allenai/specter2", source="hf", load_as="proximity", set_active=True)
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    model.to(device)
+    model.eval()
+
+    batch_size = 16
+    all_embeddings = []
+    
+    with torch.no_grad():
+        for i in range(0, len(sentences), batch_size):
+            batch = sentences[i:i+batch_size]
+            inputs = tokenizer(batch, padding=True, truncation=True, return_tensors="pt", return_token_type_ids=False, max_length=512)
+            inputs = {k: v.to(device) for k, v in inputs.items()}
+            output = model(**inputs)
+            batch_emb = output.last_hidden_state[:, 0, :].cpu().numpy()
+            all_embeddings.append(batch_emb)
+            
+    if not all_embeddings:
+        return np.array([])
+    return np.vstack(all_embeddings)
 
 
 def _cluster(embeddings: np.ndarray, threshold: float) -> np.ndarray:
@@ -202,8 +233,14 @@ def load_scopus_csv(file_path: str) -> str:
     abs_texts = list(df["Abstract"].dropna().astype(str)) if "Abstract" in cols else []
     ttl_texts = list(df["Title"].dropna().astype(str))    if "Title"    in cols else []
 
-    abs_sents = _texts_to_sentences(abs_texts)
-    ttl_sents = _texts_to_sentences(ttl_texts)
+    # Combine Title and Abstract
+    df["Combined"] = df["Title"].fillna("") + " " + df["Abstract"].fillna("")
+    df.to_csv("loaded_data.csv", index=False, encoding="utf-8")
+    combined_texts = list(df["Combined"].astype(str))
+    
+    # We no longer split into sentences. Each paper is one document.
+    abs_sents = combined_texts
+    ttl_sents = ttl_texts
 
     years      = pd.to_numeric(df["Year"], errors="coerce").dropna() if "Year" in cols else pd.Series([], dtype=float)
     year_range = f"{int(years.min())} – {int(years.max())}" if len(years) else "N/A"
@@ -246,16 +283,53 @@ def run_bertopic_discovery(run_key: str = "abstract", threshold: float = 0.7) ->
     col   = RUN_CONFIGS[run_key][0]
     texts = list(df[col].dropna().astype(str))
 
+    # Documents instead of sentences
     all_sentences = _texts_to_sentences(texts)
 
-    # FIX 1: Cap sentences to avoid 730MB distance matrix
+    # Cap sentences if needed
     sentences = all_sentences[:MAX_SENTENCES]
-    print(f"[run_bertopic] {len(all_sentences)} sentences → capped to {len(sentences)}")
+    print(f"[run_bertopic] {len(all_sentences)} items → capped to {len(sentences)}")
 
     embeddings = _embed(sentences)
     np.save(f"emb_{run_key}.npy", embeddings)
 
-    labels    = _cluster(embeddings, threshold)
+    # HDBSCAN + UMAP dynamic loop
+    best_labels = None
+    best_n_clusters = 0
+    best_params = {}
+    
+    found = False
+    for n_neighbors in [5, 10, 15]:
+        for min_cluster_size in [5, 10, 15]:
+            for cluster_selection_epsilon in [0.5, 0.55, 0.6]:
+                reducer = umap.UMAP(n_neighbors=n_neighbors, n_components=5, metric='cosine', random_state=42)
+                umap_emb = reducer.fit_transform(embeddings)
+                
+                db = hdbscan.HDBSCAN(min_cluster_size=min_cluster_size, cluster_selection_epsilon=cluster_selection_epsilon, metric='euclidean')
+                labels = db.fit_predict(umap_emb)
+                
+                n_clusters = len(set(labels) - {-1})
+                if 15 <= n_clusters <= 30:
+                    best_labels = labels
+                    best_n_clusters = n_clusters
+                    best_params = {'n_neighbors': n_neighbors, 'min_cluster_size': min_cluster_size, 'eps': cluster_selection_epsilon}
+                    found = True
+                    break
+            if found: break
+        if found: break
+        
+    if not found:
+        # Fallback to defaults
+        reducer = umap.UMAP(n_neighbors=10, n_components=5, metric='cosine', random_state=42)
+        umap_emb = reducer.fit_transform(embeddings)
+        db = hdbscan.HDBSCAN(min_cluster_size=5, cluster_selection_epsilon=0.5, metric='euclidean')
+        best_labels = db.fit_predict(umap_emb)
+        best_params = {'fallback': True}
+        
+    labels = best_labels
+    
+    # We assign noise points to the nearest cluster or just leave as noise.
+    # The current code _build_summaries ignores -1 labels.
     summaries = _build_summaries(labels, sentences, embeddings)
 
     with open(f"summaries_{run_key}.json", "w") as f:
@@ -348,6 +422,7 @@ def label_topics_with_llm(run_key: str = "abstract") -> str:
     top = summaries[:MAX_LABEL_TOPICS]
     llm_a = _get_llm()
     llm_b = _get_council_llm_b()
+    llm_c = _get_council_llm_c()
     parser = JsonOutputParser()
 
     prompt = PromptTemplate(
@@ -361,27 +436,35 @@ def label_topics_with_llm(run_key: str = "abstract") -> str:
     )
     chain_a = prompt | llm_a | parser
     chain_b = prompt | llm_b | parser
+    chain_c = prompt | llm_c | parser
 
-    # Batch call both models
+    # Batch call all models
     topics_json = json.dumps(list(map(lambda s: {"id": s["topic_id"], "sents": s["nearest_sentences"][:2]}, top)), indent=2)
     res_a = chain_a.invoke({"topics_json": topics_json, "n": len(top)})
     res_b = chain_b.invoke({"topics_json": topics_json, "n": len(top)})
+    res_c = chain_c.invoke({"topics_json": topics_json, "n": len(top)})
 
     idx_a = {str(item["topic_id"]): item for item in res_a}
     idx_b = {str(item["topic_id"]): item for item in res_b}
+    idx_c = {str(item["topic_id"]): item for item in res_c}
 
     def merge_council(s):
         ra = idx_a.get(str(s["topic_id"]), {"label": "Unknown", "reasoning": ""})
         rb = idx_b.get(str(s["topic_id"]), {"label": "Unknown", "reasoning": ""})
+        rc = idx_c.get(str(s["topic_id"]), {"label": "Unknown", "reasoning": ""})
+        
         l_a, r_a = ra["label"], ra["reasoning"]
         l_b, r_b = rb["label"], rb["reasoning"]
+        l_c, r_c = rc["label"], rc["reasoning"]
         
-        # Overlap score
-        w_a, w_b = set(l_a.lower().split()), set(l_b.lower().split())
-        score = round(len(w_a & w_b) / max(len(w_a | w_b), 1), 2)
-        agreed = score >= 0.4
+        s_ab = _council_agreement_score(l_a, l_b)
+        s_bc = _council_agreement_score(l_b, l_c)
+        s_ca = _council_agreement_score(l_c, l_a)
         
-        ui = format_consensus_ui(l_a, l_b, agreed, score, r_a, r_b)
+        score = max(s_ab, s_bc, s_ca)
+        agreed = score >= 0.65
+        
+        ui = format_consensus_ui(l_a, l_b, l_c, agreed, score, r_a, r_b, r_c)
         return {
             **s, "label": l_a,
             "council_ui": ui
@@ -413,6 +496,7 @@ def consolidate_into_themes(run_key: str = "abstract", theme_map: str = "") -> s
 
     llm_a = _get_llm()
     llm_b = _get_council_llm_b()
+    llm_c = _get_council_llm_c()
     parser = JsonOutputParser()
 
     prompt = PromptTemplate(
@@ -426,18 +510,25 @@ def consolidate_into_themes(run_key: str = "abstract", theme_map: str = "") -> s
     )
     chain_a = prompt | llm_a | parser
     chain_b = prompt | llm_b | parser
+    chain_c = prompt | llm_c | parser
 
     summary = json.dumps(list(map(lambda t: {"id": t["topic_id"], "lbl": t["label"]}, labelled)), indent=2)
     raw_a = chain_a.invoke({"topics_json": summary})
     raw_b = chain_b.invoke({"topics_json": summary})
+    raw_c = chain_c.invoke({"topics_json": summary})
 
     # Simple comparison of first 2 themes generated
     l_a = ", ".join(map(lambda x: x["theme_name"], raw_a[:2]))
     l_b = ", ".join(map(lambda x: x["theme_name"], raw_b[:2]))
-    w_a, w_b = set(l_a.lower().split()), set(l_b.lower().split())
-    score = round(len(w_a & w_b) / max(len(w_a | w_b), 1), 2)
+    l_c = ", ".join(map(lambda x: x["theme_name"], raw_c[:2]))
+    
+    s_ab = _council_agreement_score(l_a, l_b)
+    s_bc = _council_agreement_score(l_b, l_c)
+    s_ca = _council_agreement_score(l_c, l_a)
+    
+    score = max(s_ab, s_bc, s_ca)
     agreed = score >= 0.3
-    ui = format_consensus_ui(l_a, l_b, agreed, score)
+    ui = format_consensus_ui(l_a, l_b, l_c, agreed, score)
 
     themes = list(map(lambda t: {**t, "council_ui": ui}, raw_a))
 
@@ -649,15 +740,19 @@ def _get_council_llm_b() -> ChatGroq:
     """Return the Groq Llama-3 model as the second council LLM."""
     return ChatGroq(model="llama-3.3-70b-versatile", temperature=0.2, max_retries=0)
 
+def _get_council_llm_c() -> ChatGoogleGenerativeAI:
+    """Return the Gemini model as the third council LLM."""
+    return ChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=0.2, max_retries=0)
 
-def format_consensus_ui(label_a, label_b, agreed, score, reason_a="", reason_b=""):
-    """Generate an ultra-compact HTML Argument UI."""
+
+def format_consensus_ui(label_a, label_b, label_c="", agreed=False, score=0.0, reason_a="", reason_b="", reason_c=""):
+    """Generate an ultra-compact HTML Argument UI for 3 models."""
     status_icon = "✅ Match" if agreed else "⚠️ Diverge"
     status_color = "#2ecc71" if agreed else "#e67e22"
     
     return f"""
 <div style="margin-top:4px; border-left: 2px solid {status_color}; padding-left:8px; font-size:0.75rem;">
-    <div style="color:{status_color}; font-weight:700; margin-bottom:2px;">{status_icon} ({score})</div>
+    <div style="color:{status_color}; font-weight:700; margin-bottom:2px;">{status_icon} (Max Match: {score})</div>
     <div style="display:flex; gap:10px;">
         <div style="flex:1; background:#0d1117; padding:6px; border-radius:4px; border:1px solid #30363d;">
             <b style="color:#7fb3f5; font-size:0.65rem;">MISTRAL:</b> {reason_a}
@@ -665,18 +760,21 @@ def format_consensus_ui(label_a, label_b, agreed, score, reason_a="", reason_b="
         <div style="flex:1; background:#0d1117; padding:6px; border-radius:4px; border:1px solid #30363d;">
             <b style="color:#7fb3f5; font-size:0.65rem;">GROQ:</b> {reason_b}
         </div>
+        <div style="flex:1; background:#0d1117; padding:6px; border-radius:4px; border:1px solid #30363d;">
+            <b style="color:#7fb3f5; font-size:0.65rem;">GEMINI:</b> {reason_c}
+        </div>
     </div>
 </div>
 """
 
-
 def _council_agreement_score(label_a: str, label_b: str) -> float:
-    """Compute word-level Jaccard similarity between two label strings."""
-    words_a = set(label_a.lower().split())
-    words_b = set(label_b.lower().split())
-    intersection = words_a & words_b
-    union        = words_a | words_b
-    return round(len(intersection) / max(len(union), 1), 3)
+    """Compute semantic cosine similarity between two label strings."""
+    global _label_sim_model
+    if _label_sim_model is None:
+        _label_sim_model = SentenceTransformer("all-MiniLM-L6-v2")
+    
+    embs = _label_sim_model.encode([label_a, label_b])
+    return round(float(cosine_similarity([embs[0]], [embs[1]])[0][0]), 3)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -685,35 +783,54 @@ def _council_agreement_score(label_a: str, label_b: str) -> float:
 @tool
 def run_dbscan_clustering(run_key: str = "abstract", eps: float = 0.3, min_samples: int = 3) -> str:
     """
-    Run DBSCAN clustering on the SAME embeddings produced by run_bertopic_discovery.
-    Operates in 384-dim cosine space (no UMAP), complementing the existing
-    AgglomerativeClustering results. Outputs stored separately — does NOT overwrite
-    agglomerative results.
-
-    Uses sklearn DBSCAN with metric='cosine', algorithm='brute'.
-    Noise points (label=-1) are reported but excluded from cluster summaries.
-
-    Args:
-        run_key:     'abstract' or 'title'
-        eps:         Maximum cosine distance between points in same cluster (default 0.3)
-        min_samples: Minimum points to form a core (default 3)
-
-    Returns:
-        JSON: n_clusters, noise_points, largest_cluster, summaries_file, chart files.
+    Run HDBSCAN + UMAP clustering on the embeddings.
+    Loops to find hyperparameters that yield between 15 and 30 clusters.
+    Also ensures min_cluster_size is around 5.
+    (eps and min_samples args are kept for interface compatibility but may be overridden by the loop).
     """
     embeddings = np.load(f"emb_{run_key}.npy")
 
-    # Read sentences from existing summaries for representative sentence lookup
     with open(f"summaries_{run_key}.json", encoding="utf-8") as f:
         agg_summaries = json.load(f)
-
-    # Rebuild flat sentence list from agglomerative nearest_sentences
-    # (original sentences not persisted, so we use nearest_sentences as proxy)
+        
     all_nearest = [s for summ in agg_summaries for s in summ.get("nearest_sentences", [])]
+    if not all_nearest:
+        import pandas as pd
+        df = pd.read_csv("loaded_data.csv")
+        all_nearest = list(df["Combined"].dropna().astype(str))
 
-    db = DBSCAN(eps=eps, min_samples=min_samples, metric="cosine", algorithm="brute")
-    db_labels = db.fit_predict(embeddings)
-
+    best_labels = None
+    best_n_clusters = 0
+    best_params = {}
+    
+    found = False
+    for n_neighbors in [5, 10, 15]:
+        for min_cluster_size in [5, 10, 15]:
+            for cluster_selection_epsilon in [0.4, 0.5, 0.6]:
+                reducer = umap.UMAP(n_neighbors=n_neighbors, n_components=5, metric='cosine', random_state=42)
+                umap_emb = reducer.fit_transform(embeddings)
+                
+                db = hdbscan.HDBSCAN(min_cluster_size=min_cluster_size, cluster_selection_epsilon=cluster_selection_epsilon, metric='euclidean')
+                labels = db.fit_predict(umap_emb)
+                
+                n_clusters = len(set(labels) - {-1})
+                if 15 <= n_clusters <= 30:
+                    best_labels = labels
+                    best_n_clusters = n_clusters
+                    best_params = {'n_neighbors': n_neighbors, 'min_cluster_size': min_cluster_size, 'eps': cluster_selection_epsilon}
+                    found = True
+                    break
+            if found: break
+        if found: break
+        
+    if not found:
+        reducer = umap.UMAP(n_neighbors=10, n_components=5, metric='cosine', random_state=42)
+        umap_emb = reducer.fit_transform(embeddings)
+        db = hdbscan.HDBSCAN(min_cluster_size=5, cluster_selection_epsilon=0.5, metric='euclidean')
+        best_labels = db.fit_predict(umap_emb)
+        best_params = {'fallback': True}
+        
+    db_labels = best_labels
     valid_ids    = sorted(set(db_labels.tolist()) - {-1})
     noise_count  = int((db_labels == -1).sum())
 
@@ -727,11 +844,11 @@ def run_dbscan_clustering(run_key: str = "abstract", eps: float = 0.3, min_sampl
                                embeddings[: len(all_nearest or ["x"])],
                                min(3, len(all_nearest or ["x"])))
         return {
-            "cluster_id":            cid,
+            "cluster_id":            int(cid),
             "count":                 count,
             "centroid":              centroids[cid].tolist(),
             "nearest_sentences":     sents,
-            "source":                "dbscan",
+            "source":                "hdbscan",
         }
 
     summaries = list(map(_dbscan_summary, valid_ids))
@@ -740,7 +857,6 @@ def run_dbscan_clustering(run_key: str = "abstract", eps: float = 0.3, min_sampl
     with open(out_file, "w", encoding="utf-8") as f:
         json.dump(summaries, f, indent=2)
 
-    # ── Chart 1: DBSCAN Scatter (PCA 2D, colored by cluster) ─────────────────
     n_comp = min(2, len(embeddings), embeddings.shape[1])
     pca2   = PCA(n_components=n_comp).fit_transform(embeddings)
     x_vals = pca2[:, 0].tolist()
@@ -750,7 +866,7 @@ def run_dbscan_clustering(run_key: str = "abstract", eps: float = 0.3, min_sampl
     fig_scatter = px.scatter(
         x=x_vals, y=y_vals,
         color=list(map(str, colors)),
-        title=f"DBSCAN Cluster Map ({run_key}) — eps={eps}, min_samples={min_samples}",
+        title=f"HDBSCAN Cluster Map ({run_key}) — {best_params}",
         labels={"x": "PC1", "y": "PC2", "color": "Cluster"},
         opacity=0.7,
     )
@@ -758,13 +874,12 @@ def run_dbscan_clustering(run_key: str = "abstract", eps: float = 0.3, min_sampl
     chart_scatter = f"chart_{run_key}_dbscan_scatter.html"
     fig_scatter.write_html(chart_scatter, include_plotlyjs="cdn")
 
-    # ── Chart 2: DBSCAN vs Agglomerative cluster-count comparison ────────────
     agg_count  = len(agg_summaries)
     dbscan_count = len(summaries)
     fig_cmp = px.bar(
-        x=["Agglomerative", "DBSCAN"],
+        x=["Agglomerative", "HDBSCAN"],
         y=[agg_count, dbscan_count],
-        color=["Agglomerative", "DBSCAN"],
+        color=["Agglomerative", "HDBSCAN"],
         color_discrete_sequence=["#4a90d9", "#e67e22"],
         title=f"Cluster Count Comparison ({run_key})",
         labels={"x": "Method", "y": "# Clusters"},
@@ -782,8 +897,7 @@ def run_dbscan_clustering(run_key: str = "abstract", eps: float = 0.3, min_sampl
         "n_clusters":       len(summaries),
         "noise_points":     noise_count,
         "largest_cluster":  largest,
-        "eps_used":         eps,
-        "min_samples_used": min_samples,
+        "best_params":      best_params,
         "summaries_file":   out_file,
         "charts":           [chart_scatter, chart_cmp],
         "preview":          summaries[:3],
@@ -794,7 +908,7 @@ def run_dbscan_clustering(run_key: str = "abstract", eps: float = 0.3, min_sampl
 # Tool 9 — refine_large_clusters
 # ─────────────────────────────────────────────────────────────────────────────
 @tool
-def refine_large_clusters(run_key: str = "abstract", size_threshold: int = 200) -> str:
+def refine_large_clusters(run_key: str = "abstract", size_threshold: int = 100) -> str:
     """
     Post-processing: identifies overly large DBSCAN clusters and refines them
     into sub-clusters using a tighter AgglomerativeClustering threshold (0.45).
@@ -940,10 +1054,11 @@ def run_ai_council(run_key: str = "abstract") -> str:
 
     # ── Model A (analytical Mistral) ──────────────────────────────────────────
     llm_a  = _get_llm()   # temperature=0.2
-    llm_b  = _get_council_llm_b()  # temperature=0.8
+    llm_b  = _get_council_llm_b()  # temperature=0.2
+    llm_c  = _get_council_llm_c()  # temperature=0.2
 
     council_prompt_tmpl = (
-        "You are an expert thematic analyst reviewing DBSCAN-discovered clusters "
+        "You are an expert thematic analyst reviewing HDBSCAN-discovered clusters "
         "from an academic corpus.\n\n"
         "Below are cluster IDs with their top-3 representative sentences:\n\n"
         "{topics_json}\n\n"
@@ -955,18 +1070,14 @@ def run_ai_council(run_key: str = "abstract") -> str:
         "Return ALL {n} clusters. Do not skip any."
     )
 
-    prompt_a = PromptTemplate(
-        input_variables=["topics_json", "n"],
-        template=council_prompt_tmpl,
-    )
-    prompt_b = PromptTemplate(
-        input_variables=["topics_json", "n"],
-        template=council_prompt_tmpl,
-    )
+    prompt_a = PromptTemplate(input_variables=["topics_json", "n"], template=council_prompt_tmpl)
+    prompt_b = PromptTemplate(input_variables=["topics_json", "n"], template=council_prompt_tmpl)
+    prompt_c = PromptTemplate(input_variables=["topics_json", "n"], template=council_prompt_tmpl)
 
     parser    = JsonOutputParser()
     chain_a   = prompt_a | llm_a | parser
     chain_b   = prompt_b | llm_b | parser
+    chain_c   = prompt_c | llm_c | parser
 
     input_data = {
         "topics_json": json.dumps(topics_for_prompt, indent=2),
@@ -975,31 +1086,44 @@ def run_ai_council(run_key: str = "abstract") -> str:
 
     results_a = chain_a.invoke(input_data)
     results_b = chain_b.invoke(input_data)
+    results_c = chain_c.invoke(input_data)
 
     idx_a = {str(r["cluster_id"]): r for r in results_a}
     idx_b = {str(r["cluster_id"]): r for r in results_b}
+    idx_c = {str(r["cluster_id"]): r for r in results_c}
 
     # ── Consensus step ────────────────────────────────────────────────────────
     def _consensus(cluster_summary):
         cid    = str(cluster_summary["cluster_id"])
         ra     = idx_a.get(cid, {})
         rb     = idx_b.get(cid, {})
+        rc     = idx_c.get(cid, {})
         label_a = ra.get("label", f"Cluster {cid}")
         label_b = rb.get("label", f"Cluster {cid}")
+        label_c = rc.get("label", f"Cluster {cid}")
 
-        score   = _council_agreement_score(label_a, label_b)
+        s_ab   = _council_agreement_score(label_a, label_b)
+        s_bc   = _council_agreement_score(label_b, label_c)
+        s_ca   = _council_agreement_score(label_c, label_a)
+        
+        max_score = max(s_ab, s_bc, s_ca)
+        agreed = max_score >= 0.65
 
-        # High agreement — use Model A label
-        consensus = label_a if score >= 0.4 else (
-            # Low agreement — Mistral judge picks (deterministic: use label_a from judge prompt)
-            label_a
-        )
-        council_reasoning = (
-            f"A: '{label_a}' | B: '{label_b}' | Jaccard={score:.2f} | "
-            + ("AGREED" if score >= 0.4 else f"DIVERGED → Model A selected as primary")
-        )
+        # Pick the label that has the highest average agreement with others
+        avg_a = (s_ab + s_ca) / 2
+        avg_b = (s_ab + s_bc) / 2
+        avg_c = (s_bc + s_ca) / 2
+        
+        if avg_a >= avg_b and avg_a >= avg_c:
+            best_label = label_a
+        elif avg_b >= avg_a and avg_b >= avg_c:
+            best_label = label_b
+        else:
+            best_label = label_c
 
-        ui = format_consensus_ui(label_a, label_b, score >= 0.4, score, ra.get("reasoning",""), rb.get("reasoning",""))
+        consensus = best_label if agreed else label_a
+        
+        ui = format_consensus_ui(label_a, label_b, label_c, agreed, max_score, ra.get("reasoning",""), rb.get("reasoning",""), rc.get("reasoning",""))
 
         return {
             "cluster_id":        cluster_summary["cluster_id"],
@@ -1007,11 +1131,12 @@ def run_ai_council(run_key: str = "abstract") -> str:
             "nearest_sentences": cluster_summary.get("nearest_sentences", [])[:3],
             "label_a":           label_a,
             "label_b":           label_b,
-            "consensus_label":   label_a,
-            "agreement_score":   score,
+            "label_c":           label_c,
+            "consensus_label":   consensus,
+            "agreement_score":   max_score,
             "council_ui":        ui,
             "source":            "dbscan_ai_council",
-            "label":             label_a,
+            "label":             consensus,
             "reasoning":         ra.get("reasoning", ""),
         }
 
@@ -1021,7 +1146,7 @@ def run_ai_council(run_key: str = "abstract") -> str:
     with open(out_file, "w", encoding="utf-8") as f:
         json.dump(council_labels, f, indent=2)
 
-    agreed_count   = len(list(filter(lambda c: c["agreement_score"] >= 0.4, council_labels)))
+    agreed_count   = len(list(filter(lambda c: c["agreement_score"] >= 0.65, council_labels)))
     agreement_rate = round(agreed_count / max(len(council_labels), 1) * 100, 1)
 
     return json.dumps({
@@ -1032,8 +1157,7 @@ def run_ai_council(run_key: str = "abstract") -> str:
         "output_file":    out_file,
         "note": (
             "council_labels contain 'label' field for PAJAIS compatibility. "
-            "Model A = Mistral Large (analytical). "
-            "Model B = Groq Llama-3.3-70b-versatile (independent second opinion)."
+            "Model A = Mistral Large. Model B = Groq Llama-3. Model C = Gemini Flash."
         ),
         "preview": council_labels[:4],
     }, indent=2)
